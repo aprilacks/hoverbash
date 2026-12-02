@@ -9,7 +9,8 @@ public class HoverBash : ModuleRules
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 
         PublicDependencyModuleNames.AddRange(new string[] {
-    "Core", "CoreUObject", "Engine", "InputCore", "EnhancedInput", "ProceduralMeshComponent"
+    "Core", "CoreUObject", "Engine", "InputCore", "EnhancedInput",
+    "ProceduralMeshComponent", "PhysicsCore"
 });
 
         PrivateDependencyModuleNames.AddRange(new string[] {  });

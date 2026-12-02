@@ -1,6 +1,7 @@
 #include "RoadActor.h"
 #include "ProceduralMeshComponent.h"
 #include "Materials/MaterialInterface.h"
+#include "Engine/CollisionProfile.h"
 
 ARoadActor::ARoadActor()
 {
@@ -8,7 +9,11 @@ ARoadActor::ARoadActor()
 
 	Mesh = CreateDefaultSubobject<UProceduralMeshComponent>(TEXT("Mesh"));
 	SetRootComponent(Mesh);
-	Mesh->bUseAsyncCooking = true;
+
+	// Cocinado síncrono: la colisión existe desde el primer frame
+	Mesh->bUseAsyncCooking = false;
+	Mesh->bUseComplexAsSimpleCollision = true;
+	Mesh->SetCollisionProfileName(UCollisionProfile::BlockAll_ProfileName);
 }
 
 void ARoadActor::OnConstruction(const FTransform& Transform)
@@ -17,24 +22,47 @@ void ARoadActor::OnConstruction(const FTransform& Transform)
 	Generate();
 }
 
-// Añade 2 vértices (borde izquierdo y derecho) en una posición de la carretera
+// Un quad con los vértices dados en sentido antihorario visto desde fuera
+void ARoadActor::AddQuad(int32 A, int32 B, int32 C, int32 D)
+{
+	if (!bFlipWinding)
+	{
+		Triangles.Add(A); Triangles.Add(B); Triangles.Add(C);
+		Triangles.Add(A); Triangles.Add(C); Triangles.Add(D);
+	}
+	else
+	{
+		Triangles.Add(A); Triangles.Add(C); Triangles.Add(B);
+		Triangles.Add(A); Triangles.Add(D); Triangles.Add(C);
+	}
+}
+
+// Añade 8 vértices por fila (cada cara tiene los suyos para tener normales duras):
+// 0 arriba-izq, 1 arriba-der, 2 lado izq arriba, 3 lado izq abajo,
+// 4 lado der arriba, 5 lado der abajo, 6 abajo-izq, 7 abajo-der
 void ARoadActor::AddRoadRow(const FVector& Center, float Yaw, float V)
 {
 	const FVector Right = FRotator(0.f, Yaw, 0.f).RotateVector(FVector::RightVector);
+	const FVector Down(0.f, 0.f, -RoadThickness);
+	const FVector L = Center - Right * RoadWidth * 0.5f;
+	const FVector R = Center + Right * RoadWidth * 0.5f;
 
-	Vertices.Add(Center - Right * RoadWidth * 0.5f);
-	Vertices.Add(Center + Right * RoadWidth * 0.5f);
-
-	Normals.Add(FVector::UpVector);
-	Normals.Add(FVector::UpVector);
-
-	UVs.Add(FVector2D(0.f, V));
-	UVs.Add(FVector2D(1.f, V));
+	// Arriba
+	Vertices.Add(L);        Normals.Add(FVector::UpVector);   UVs.Add(FVector2D(0.f, V));
+	Vertices.Add(R);        Normals.Add(FVector::UpVector);   UVs.Add(FVector2D(1.f, V));
+	// Lado izquierdo
+	Vertices.Add(L);        Normals.Add(-Right);              UVs.Add(FVector2D(0.f, V));
+	Vertices.Add(L + Down); Normals.Add(-Right);              UVs.Add(FVector2D(0.1f, V));
+	// Lado derecho
+	Vertices.Add(R);        Normals.Add(Right);               UVs.Add(FVector2D(0.f, V));
+	Vertices.Add(R + Down); Normals.Add(Right);               UVs.Add(FVector2D(0.1f, V));
+	// Abajo
+	Vertices.Add(L + Down); Normals.Add(FVector::DownVector); UVs.Add(FVector2D(0.f, V));
+	Vertices.Add(R + Down); Normals.Add(FVector::DownVector); UVs.Add(FVector2D(1.f, V));
 }
 
 void ARoadActor::Generate()
 {
-	UE_LOG(LogTemp, Warning, TEXT("Road Generate v3"));
 	Mesh->ClearAllMeshSections();
 	Vertices.Reset();
 	Triangles.Reset();
@@ -55,12 +83,13 @@ void ARoadActor::Generate()
 		Center += FRotator(0.f, Yaw, 0.f).Vector() * SegmentLength;
 		AddRoadRow(Center, Yaw, static_cast<float>(i));
 
-		// Unir la fila anterior con la nueva: 2 triángulos (sentido horario visto desde arriba)
-		const int32 B = (i - 1) * 2;
-		// Cara B (orden inverso)
-		Triangles.Add(B);     Triangles.Add(B + 1); Triangles.Add(B + 2);
-		Triangles.Add(B + 1); Triangles.Add(B + 3); Triangles.Add(B + 2);
+		const int32 Prev = (i - 1) * 8;
+		const int32 Cur = i * 8;
 
+		AddQuad(Prev + 0, Prev + 1, Cur + 1, Cur + 0); // arriba
+		AddQuad(Cur + 3, Prev + 3, Prev + 2, Cur + 2); // lado izquierdo
+		AddQuad(Prev + 5, Cur + 5, Cur + 4, Prev + 4); // lado derecho
+		AddQuad(Prev + 6, Cur + 6, Cur + 7, Prev + 7); // abajo
 	}
 
 	Mesh->CreateMeshSection(
@@ -72,4 +101,4 @@ void ARoadActor::Generate()
 	{
 		Mesh->SetMaterial(0, RoadMaterial);
 	}
-}
+}	
