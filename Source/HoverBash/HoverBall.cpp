@@ -21,6 +21,14 @@
 #include "Engine/DamageEvents.h"
 #include "Kismet/GameplayStatics.h"
 #include "RoadActor.h"
+#include "EngineUtils.h"
+#include "Engine/Light.h"
+#include "Engine/SkyLight.h"
+#include "Camera/PlayerCameraManager.h"
+#include "GameFramework/Controller.h"
+#include "EnemyBase.h"
+#include "HoverBashGameManager.h"
+#include "GameFramework/DamageType.h"
 
 AHoverBall::AHoverBall()
 {
@@ -30,7 +38,6 @@ AHoverBall::AHoverBall()
 	bUseControllerRotationPitch = false;
 	bUseControllerRotationRoll = false;
 
-	// Cuerpo físico: la bola
 	Sphere = CreateDefaultSubobject<USphereComponent>(TEXT("Sphere"));
 	SetRootComponent(Sphere);
 	Sphere->InitSphereRadius(50.f);
@@ -42,12 +49,10 @@ AHoverBall::AHoverBall()
 	Sphere->SetMassOverrideInKg(NAME_None, 100.f, true);
 	Sphere->BodyInstance.bUseCCD = true;
 
-	// Raíz visual: rotación absoluta, para que no ruede con la bola
 	VisualRoot = CreateDefaultSubobject<USceneComponent>(TEXT("VisualRoot"));
 	VisualRoot->SetupAttachment(Sphere);
 	VisualRoot->SetUsingAbsoluteRotation(true);
 
-	// Tabla provisional (cubo achatado). Se cambia por tu modelo en el Blueprint.
 	BoardMesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("BoardMesh"));
 	BoardMesh->SetupAttachment(VisualRoot);
 	BoardMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
@@ -59,7 +64,6 @@ AHoverBall::AHoverBall()
 		BoardMesh->SetStaticMesh(CubeMesh.Object);
 	}
 
-	// Pivote de la cámara: posición y rotación absolutas, las actualizamos nosotros en el Tick
 	CameraPivot = CreateDefaultSubobject<USceneComponent>(TEXT("CameraPivot"));
 	CameraPivot->SetupAttachment(Sphere);
 	CameraPivot->SetUsingAbsoluteLocation(true);
@@ -71,19 +75,16 @@ AHoverBall::AHoverBall()
 	SpringArm->SocketOffset = FVector(0.f, 0.f, 150.f);
 	SpringArm->SetRelativeRotation(FRotator(-15.f, 0.f, 0.f));
 	SpringArm->bUsePawnControlRotation = false;
-	// El brazo hereda el cabeceo del pivote: así la cámara puede seguir la pendiente del suelo
+
 	SpringArm->bInheritPitch = true;
 	SpringArm->bInheritRoll = false;
-	// La cámara choca con el terreno y se acerca al jugador en vez de atravesarlo
-	// La colisión del brazo de Unreal está desactivada a propósito: coloca la cámara de golpe en el punto de choque
-	// (eso es un "teletransporte"). La colisión la hacemos nosotros en el Tick, con velocidad de cambio limitada.
+
 	SpringArm->bDoCollisionTest = false;
 	SpringArm->ProbeChannel = ECC_Camera;
 	SpringArm->ProbeSize = CameraProbeSize;
-	// Sin retraso de posición: su origen "cortaba" las crestas de las colinas y podía quedar dentro del terreno
+
 	SpringArm->bEnableCameraLag = false;
-	// Sin retraso de rotación del brazo: el giro se suaviza en el pivote (CameraYawSpeed), así el barrido
-	// de colisión de la cámara comprueba exactamente el mismo camino que usa el brazo
+
 	SpringArm->bEnableCameraRotationLag = false;
 
 	Camera = CreateDefaultSubobject<UCameraComponent>(TEXT("Camera"));
@@ -97,12 +98,10 @@ void AHoverBall::BeginPlay()
 	HeadingYaw = GetActorRotation().Yaw;
 	VisualRoot->SetWorldRotation(FRotator(0.f, HeadingYaw, 0.f));
 
-	// Respeta la posición/rotación que le hayas puesto a la tabla en el Blueprint
 	BoardBaseLocation = BoardMesh->GetRelativeLocation();
 	BoardBaseRotation = BoardMesh->GetRelativeRotation().Quaternion();
 	BoardTilt = FRotator(0.f, HeadingYaw, 0.f).Quaternion();
 
-	// Bola sin fricción: la velocidad la controlamos nosotros
 	UPhysicalMaterial* Mat = NewObject<UPhysicalMaterial>(this);
 	Mat->Friction = 0.f;
 	Mat->StaticFriction = 0.f;
@@ -114,21 +113,24 @@ void AHoverBall::BeginPlay()
 
 	WallEnergy = FMath::Clamp(StartingWallEnergy, 0.f, MaxWallEnergy);
 
-	// Por si has cambiado estos valores en el Blueprint
 	SpringArm->ProbeSize = CameraProbeSize;
 	CameraPivotZ = GetActorLocation().Z + PivotHeight;
 	CameraYaw = HeadingYaw;
+	CameraWallShift = 0.f;
+	CameraWallAlpha = 0.f;
 	CameraPivot->SetWorldLocation(GetActorLocation() + FVector(0.f, 0.f, PivotHeight));
 	CameraPitch = 0.f;
 	CameraPivot->SetWorldRotation(FRotator(0.f, CameraYaw, 0.f));
 	CameraDesiredLen = BaseArmLength;
 	CameraAppliedLen = BaseArmLength;
 
-	// Vida
 	Health = MaxHealth;
 	bDead = false;
+	Level = 1;
+	Experience = 0;
+	DashHitEnemies.Reset();
+	GameManager = AHoverBashGameManager::Get(this);
 
-	// Vueltas: cada una mide LapGrowth veces la anterior
 	CompletedLaps = 0;
 	RaceProgressCm = 0.f;
 	CurrentLapLength = LapBaseLength;
@@ -141,10 +143,6 @@ void AHoverBall::BeginPlay()
 		UE_LOG(LogTemp, Warning, TEXT("HoverBall: no hay ningun RoadActor en el nivel, las vueltas no avanzaran."));
 	}
 }
-
-// ---------------------------------------------------------------------
-// Vida y vueltas
-// ---------------------------------------------------------------------
 
 float AHoverBall::TakeDamage(float DamageAmount, FDamageEvent const& DamageEvent,
 	AController* EventInstigator, AActor* DamageCauser)
@@ -159,6 +157,7 @@ float AHoverBall::TakeDamage(float DamageAmount, FDamageEvent const& DamageEvent
 	if (Health <= 0.f)
 	{
 		bDead = true;
+		HandleDeath();
 		OnDied();
 	}
 	return Applied;
@@ -190,10 +189,6 @@ float AHoverBall::GetLapProgress01() const
 	return FMath::Clamp((RaceProgressCm - LapStartCm) / CurrentLapLength, 0.f, 1.f);
 }
 
-// ---------------------------------------------------------------------
-// Enhanced Input
-// ---------------------------------------------------------------------
-
 void AHoverBall::BuildInputMapping()
 {
 	InputContext = NewObject<UInputMappingContext>(this, TEXT("IMC_Ball"));
@@ -210,11 +205,17 @@ void AHoverBall::BuildInputMapping()
 	JumpAction = NewObject<UInputAction>(this, TEXT("IA_Jump"));
 	JumpAction->ValueType = EInputActionValueType::Boolean;
 
+	BoostAction = NewObject<UInputAction>(this, TEXT("IA_Boost"));
+	BoostAction->ValueType = EInputActionValueType::Boolean;
+
 	DashLeftAction = NewObject<UInputAction>(this, TEXT("IA_DashLeft"));
 	DashLeftAction->ValueType = EInputActionValueType::Boolean;
 
 	DashRightAction = NewObject<UInputAction>(this, TEXT("IA_DashRight"));
 	DashRightAction->ValueType = EInputActionValueType::Boolean;
+
+	RestartAction = NewObject<UInputAction>(this, TEXT("IA_Restart"));
+	RestartAction->ValueType = EInputActionValueType::Boolean;
 
 	InputContext->MapKey(SteerAction, EKeys::D);
 	InputContext->MapKey(SteerAction, EKeys::Right);
@@ -231,19 +232,31 @@ void AHoverBall::BuildInputMapping()
 		Stick.Modifiers.Add(NewObject<UInputModifierDeadZone>(this));
 	}
 
+	const FKey PadJumpKey = bXboxButtonLayout ? EKeys::Gamepad_FaceButton_Right : EKeys::Gamepad_FaceButton_Bottom;
+	const FKey PadBoostKey = bXboxButtonLayout ? EKeys::Gamepad_FaceButton_Bottom : EKeys::Gamepad_FaceButton_Right;
+
 	InputContext->MapKey(BrakeAction, EKeys::S);
 	InputContext->MapKey(BrakeAction, EKeys::Down);
-	InputContext->MapKey(BrakeAction, EKeys::Gamepad_LeftTriggerAxis);
+	InputContext->MapKey(BrakeAction, EKeys::Gamepad_FaceButton_Left);
+
+	InputContext->MapKey(BoostAction, EKeys::W);
+	InputContext->MapKey(BoostAction, EKeys::Up);
+	InputContext->MapKey(BoostAction, PadBoostKey);
 
 	InputContext->MapKey(DriftAction, EKeys::LeftShift);
 	InputContext->MapKey(DriftAction, EKeys::Gamepad_RightShoulder);
 
 	InputContext->MapKey(JumpAction, EKeys::SpaceBar);
-	InputContext->MapKey(JumpAction, EKeys::Gamepad_FaceButton_Bottom);
+	InputContext->MapKey(JumpAction, PadJumpKey);
 
-	// Dash lateral: clic izquierdo = izquierda, clic derecho = derecha
+	InputContext->MapKey(RestartAction, EKeys::R);
+	InputContext->MapKey(RestartAction, EKeys::Gamepad_Special_Right);
 	InputContext->MapKey(DashLeftAction, EKeys::LeftMouseButton);
+	InputContext->MapKey(DashLeftAction, EKeys::Gamepad_LeftTriggerAxis);
+	InputContext->MapKey(DashLeftAction, EKeys::Gamepad_LeftTrigger);
 	InputContext->MapKey(DashRightAction, EKeys::RightMouseButton);
+	InputContext->MapKey(DashRightAction, EKeys::Gamepad_RightTriggerAxis);
+	InputContext->MapKey(DashRightAction, EKeys::Gamepad_RightTrigger);
 }
 
 void AHoverBall::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent)
@@ -277,8 +290,12 @@ void AHoverBall::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent
 
 		EIC->BindAction(JumpAction, ETriggerEvent::Started, this, &AHoverBall::OnJumpPressed);
 
+		EIC->BindAction(BoostAction, ETriggerEvent::Started, this, &AHoverBall::OnBoostPressed);
+		EIC->BindAction(BoostAction, ETriggerEvent::Completed, this, &AHoverBall::OnBoostReleased);
+
 		EIC->BindAction(DashLeftAction, ETriggerEvent::Started, this, &AHoverBall::OnDashLeftPressed);
 		EIC->BindAction(DashRightAction, ETriggerEvent::Started, this, &AHoverBall::OnDashRightPressed);
+		EIC->BindAction(RestartAction, ETriggerEvent::Started, this, &AHoverBall::OnRestartPressed);
 	}
 	else
 	{
@@ -294,16 +311,23 @@ void AHoverBall::OnBrakeReleased() { bBrakeHeld = false; }
 void AHoverBall::OnDriftPressed() { bDriftHeld = true; }
 void AHoverBall::OnDriftReleased() { bDriftHeld = false; }
 void AHoverBall::OnJumpPressed() { bJumpQueued = true; }
+void AHoverBall::OnBoostPressed() { bBoostHeld = true; }
+void AHoverBall::OnBoostReleased() { bBoostHeld = false; }
 void AHoverBall::OnDashLeftPressed() { DashQueued = -1; }
 void AHoverBall::OnDashRightPressed() { DashQueued = 1; }
 
-// ---------------------------------------------------------------------
-// Movimiento
-// ---------------------------------------------------------------------
+void AHoverBall::OnRestartPressed()
+{
+	if (!bDead)
+	{
+		return;
+	}
+
+	UGameplayStatics::OpenLevel(this, FName(*UGameplayStatics::GetCurrentLevelName(this, true)));
+}
 
 void AHoverBall::EndDrift()
 {
-	// El turbo del drift es opcional: ahora el drift da energía de pared
 	if (bDriftGivesBoost && DriftCharge >= DriftChargeTime)
 	{
 		BoostTimeLeft = BoostDuration;
@@ -312,19 +336,21 @@ void AHoverBall::EndDrift()
 	DriftCharge = 0.f;
 }
 
-// Busca la superficie sobre la que está la bola.
-// 1) Rayo hacia abajo (suelo y pendientes suaves).
-// 2) Solo con energía: seguir pegado a la pared por la que ya ibas, o buscar una cerca con un anillo de rayos.
-bool AHoverBall::FindSurface(const FVector& Pos, float Radius, bool bAllowWall, FVector& OutNormal) const
+bool AHoverBall::FindSurface(const FVector& Pos, float Radius, bool bAllowWall, FVector& OutNormal, float& OutGap) const
 {
 	UWorld* World = GetWorld();
 	FCollisionQueryParams Params(SCENE_QUERY_STAT(BallSurface), false, this);
 	FHitResult Hit;
 
-	// 1) Suelo directo
+	auto GapOf = [&Pos](const FHitResult& H) -> float
+		{
+			return static_cast<float>(FVector::DotProduct(Pos - FVector(H.ImpactPoint), FVector(H.ImpactNormal)));
+		};
+
 	if (World->LineTraceSingleByChannel(Hit, Pos, Pos - FVector(0.f, 0.f, Radius + GroundCheckExtra), ECC_Visibility, Params))
 	{
 		OutNormal = FVector(Hit.ImpactNormal);
+		OutGap = GapOf(Hit);
 		return true;
 	}
 
@@ -335,17 +361,17 @@ bool AHoverBall::FindSurface(const FVector& Pos, float Radius, bool bAllowWall, 
 
 	const float Reach = Radius + WallProbeDistance;
 
-	// 2) Si ya corríamos por una pared, seguimos buscando en la dirección contraria a su normal
 	if (bWallRunning)
 	{
-		if (World->LineTraceSingleByChannel(Hit, Pos, Pos - SurfaceNormal * Reach, ECC_Visibility, Params))
+		const float FollowReach = Radius + FMath::Max(WallProbeDistance, WallLockDistance);
+		if (World->LineTraceSingleByChannel(Hit, Pos, Pos - SurfaceNormal * FollowReach, ECC_Visibility, Params))
 		{
 			OutNormal = FVector(Hit.ImpactNormal);
+			OutGap = GapOf(Hit);
 			return true;
 		}
 	}
 
-	// 3) Anillo de rayos alrededor de la bola (ligeramente hacia abajo): nos quedamos con el más cercano
 	float BestDist = TNumericLimits<float>::Max();
 	bool bFound = false;
 	const int32 Count = FMath::Max(WallProbeCount, 4);
@@ -359,6 +385,7 @@ bool AHoverBall::FindSurface(const FVector& Pos, float Radius, bool bAllowWall, 
 		{
 			BestDist = Hit.Distance;
 			OutNormal = FVector(Hit.ImpactNormal);
+			OutGap = GapOf(Hit);
 			bFound = true;
 		}
 	}
@@ -376,21 +403,16 @@ void AHoverBall::Tick(float DeltaTime)
 
 	DeltaTime = FMath::Min(DeltaTime, 0.05f);
 
-	// Muerto: se ignoran los controles y la tabla frena (el game over real se hará en OnDied)
 	if (bDead)
 	{
-		SteerInput = 0.f;
-		bDriftHeld = false;
-		bJumpQueued = false;
-		DashQueued = 0;
-		bBrakeHeld = true;
+		TickDead(DeltaTime);
+		return;
 	}
 
 	const float Radius = Sphere->GetScaledSphereRadius();
 	const FVector Pos = GetActorLocation();
-	const FVector Vel = Sphere->GetPhysicsLinearVelocity();
+	FVector Vel = Sphere->GetPhysicsLinearVelocity();
 
-	// --- Distancia recorrida ---
 	if (bHasLastPos)
 	{
 		DistanceTravelledCm += FVector::Dist2D(Pos, LastPos);
@@ -398,11 +420,10 @@ void AHoverBall::Tick(float DeltaTime)
 	LastPos = Pos;
 	bHasLastPos = true;
 
-	// --- Vueltas: el avance solo cuenta hacia delante a lo largo del camino ---
 	if (ARoadActor* RoadActorPtr = Road.Get())
 	{
 		const float Progress = RoadActorPtr->GetProgressAtLocation(Pos);
-		// El límite superior evita saltos raros si el camino pasa cerca de sí mismo
+
 		if (Progress > RaceProgressCm && Progress < RaceProgressCm + 20000.f)
 		{
 			RaceProgressCm = Progress;
@@ -417,17 +438,18 @@ void AHoverBall::Tick(float DeltaTime)
 		}
 	}
 
-	// --- Superficie: suelo o, si hay energía, también paredes ---
-	const bool bCanWallRun = WallEnergy > 0.f;
+	const bool bCanWallRun = WallEnergy > 0.f || bWallDescending || bWallRunning;
 	FVector N = FVector::UpVector;
-	bool bGrounded = FindSurface(Pos, Radius, bCanWallRun, N);
+	float SurfaceGap = Radius;
+	bool bGrounded = FindSurface(Pos, Radius, bCanWallRun, N, SurfaceGap);
 
-	// Casi vertical: es un muro, no una superficie sobre la que correr
-	if (bGrounded && N.Z < WallMinNormalZ)
+	const bool bWasAttached = bWallRunning || bWallDescending;
+	const float MinNormalZ = bWasAttached ? WallAttachedMinNormalZ : WallMinNormalZ;
+	if (bGrounded && N.Z < MinNormalZ)
 	{
 		bGrounded = false;
 	}
-	// Pared empinada sin energía: no cuenta como suelo
+
 	if (bGrounded && N.Z < WalkableNormalZ && !bCanWallRun)
 	{
 		bGrounded = false;
@@ -443,22 +465,32 @@ void AHoverBall::Tick(float DeltaTime)
 		N = FVector::UpVector;
 	}
 
-	// Corriendo por pared: gasta energía con el tiempo
 	bWallRunning = bGrounded && N.Z < WalkableNormalZ;
 	if (bWallRunning)
 	{
 		SurfaceNormal = N;
-		WallEnergy = FMath::Max(0.f, WallEnergy - WallEnergyDrain * DeltaTime);
+		if (!bWallDescending)
+		{
+			WallEnergy = FMath::Max(0.f, WallEnergy - WallEnergyDrain * DeltaTime);
+			if (WallEnergy <= 0.f)
+			{
+				bWallDescending = true;
+				WallDescentAlpha = 0.f;
+			}
+		}
+	}
+	else
+	{
+		bWallDescending = false;
+		WallDescentAlpha = 0.f;
 	}
 
-	// Aterrizaje: la tabla se hunde según la velocidad de caída
 	if (bGrounded && !bWasGrounded)
 	{
 		HoverVelocity = -FMath::Max(-LastVelocityZ, 0.f) * LandingImpact;
 	}
 	bWasGrounded = bGrounded;
 
-	// --- Salto ---
 	bool bJumpedThisFrame = false;
 	if (bJumpQueued)
 	{
@@ -472,16 +504,44 @@ void AHoverBall::Tick(float DeltaTime)
 		}
 	}
 
-	// --- Dash lateral ---
 	DashCooldownLeft = FMath::Max(0.f, DashCooldownLeft - DeltaTime);
-	if (DashQueued != 0)
+	bool bRedirectedInAir = false;
+
+	if (DashQueued != 0 && !bJumpedThisFrame)
 	{
-		if (bGrounded && DashCooldownLeft <= 0.f && DashTimeLeft <= 0.f)
+		if (DashCooldownLeft <= 0.f && DashTimeLeft <= 0.f)
 		{
 			DashSign = static_cast<float>(DashQueued);
 			DashHorizDir = FRotator(0.f, HeadingYaw + 90.f, 0.f).Vector() * DashSign;
 			DashTimeLeft = FMath::Max(DashDuration, 0.01f);
 			DashCooldownLeft = DashCooldown;
+			DashHitEnemies.Reset();
+
+			const FVector HeadFwd = FRotator(0.f, HeadingYaw, 0.f).Vector();
+			const FVector HeadRight = FRotator(0.f, HeadingYaw + 90.f, 0.f).Vector();
+			const float RedirectAmount = FMath::Clamp(DashRedirectAmount, 0.f, 1.f);
+			auto RedirectSide = [&](const FVector& Horizontal) -> FVector
+				{
+					const float Fwd = static_cast<float>(FVector::DotProduct(Horizontal, HeadFwd));
+					const float Side = static_cast<float>(FVector::DotProduct(Horizontal, HeadRight));
+					const float NewSide = FMath::Lerp(Side, FMath::Abs(Side) * DashSign, RedirectAmount);
+					return HeadFwd * Fwd + HeadRight * NewSide;
+				};
+
+			if (MoveDir.IsNearlyZero())
+			{
+				MoveDir = HeadFwd;
+			}
+			MoveDir = RedirectSide(MoveDir);
+			MoveDir.Z = 0.f;
+			MoveDir = MoveDir.GetSafeNormal();
+
+			if (!bGrounded)
+			{
+				const FVector NewHorizontal = RedirectSide(FVector(Vel.X, Vel.Y, 0.f));
+				Vel = FVector(NewHorizontal.X, NewHorizontal.Y, Vel.Z);
+				bRedirectedInAir = true;
+			}
 		}
 		DashQueued = 0;
 	}
@@ -491,16 +551,20 @@ void AHoverBall::Tick(float DeltaTime)
 	{
 		const float Duration = FMath::Max(DashDuration, 0.01f);
 		DashTimeLeft = FMath::Max(0.f, DashTimeLeft - DeltaTime);
-		const float Alpha = 1.f - DashTimeLeft / Duration; // 0 -> 1
+		const float Alpha = 1.f - DashTimeLeft / Duration;
 
-		// Giro visual: 0 -> 720 grados, con arranque y final suaves
 		DashSpinAngle = DashSign * DashSpinDegrees * FMath::InterpEaseInOut(0.f, 1.f, Alpha, 2.f);
+
+		ApplyDashHits();
 
 		if (bGrounded)
 		{
-			// Lateral a la tabla, pegado a la superficie, y frenando hasta 0
 			const FVector DashDir = FVector::VectorPlaneProject(DashHorizDir, N).GetSafeNormal();
 			DashVel = DashDir * DashSpeed * (1.f - Alpha);
+		}
+		else
+		{
+			DashVel = DashHorizDir * DashSpeed * AirDashSpeedScale * (1.f - Alpha);
 		}
 	}
 	else
@@ -512,7 +576,6 @@ void AHoverBall::Tick(float DeltaTime)
 	const bool bDriftKey = bDriftHeld;
 	const float Steer = FMath::Clamp(SteerInput, -1.f, 1.f);
 
-	// Si chocamos contra algo, la velocidad real baja: la igualamos
 	const FVector VelN = N * FVector::DotProduct(Vel, N);
 	const FVector VelT = Vel - VelN;
 	if (bGrounded && VelT.Size() < CurrentSpeed * 0.6f)
@@ -520,7 +583,6 @@ void AHoverBall::Tick(float DeltaTime)
 		CurrentSpeed = VelT.Size();
 	}
 
-	// --- Drift (solo en el suelo): carga energía de pared ---
 	if (bDrifting && bWallRunning)
 	{
 		EndDrift();
@@ -548,9 +610,14 @@ void AHoverBall::Tick(float DeltaTime)
 	{
 		BoostTimeLeft -= DeltaTime;
 	}
-	const bool bBoosting = BoostTimeLeft > 0.f;
 
-	// --- Turn: while drifting it turns hard towards the drift side; steering only fine-tunes it ---
+	bBoostActive = bBoostHeld && bGrounded && !bBrake && !bDead && WallEnergy > 0.f;
+	if (bBoostActive)
+	{
+		WallEnergy = FMath::Max(0.f, WallEnergy - BoostEnergyDrain * DeltaTime);
+	}
+	const bool bBoosting = BoostTimeLeft > 0.f || bBoostActive;
+
 	const float SpeedAlpha = FMath::Clamp(CurrentSpeed / MaxSpeed, 0.f, 1.f);
 	const float TurnScale = FMath::Lerp(1.f, HighSpeedTurnScale, SpeedAlpha)
 		* FMath::Clamp(CurrentSpeed / 500.f, 0.f, 1.f);
@@ -570,10 +637,37 @@ void AHoverBall::Tick(float DeltaTime)
 	const FVector Forward = HeadingRot.Vector();
 	VisualRoot->SetWorldRotation(HeadingRot);
 
-	// La cámara sigue el rumbo con suavizado (por el camino más corto, sin saltos de 360)
-	CameraYaw = FMath::RInterpTo(FRotator(0.f, CameraYaw, 0.f), HeadingRot, DeltaTime, CameraYawSpeed).Yaw;
+	float WallShiftTarget = 0.f;
+	float RoadYaw = HeadingYaw;
+	bool bHaveRoadFrame = false;
+	if (bWallRunning)
+	{
+		if (ARoadActor* RoadPtr = Road.Get())
+		{
+			FVector RoadCenter = FVector::ZeroVector;
+			FVector RoadForward = FVector::ForwardVector;
+			if (RoadPtr->GetRoadFrameAtLocation(Pos, RoadCenter, RoadForward))
+			{
+				bHaveRoadFrame = true;
+				RoadYaw = RoadForward.Rotation().Yaw;
+				CameraWallRight = FVector::CrossProduct(FVector::UpVector, RoadForward).GetSafeNormal();
 
-	// --- Inercia: la dirección de movimiento persigue al rumbo de la tabla ---
+				const float Lateral = static_cast<float>(FVector::DotProduct(Pos - RoadCenter, CameraWallRight));
+
+				const float ForwardDist = FMath::Max(CameraAppliedLen, 100.f) * 0.9f;
+				const float KeepOffCenter = ForwardDist * FMath::Tan(FMath::DegreesToRadians(FMath::Clamp(CameraWallViewAngle, 5.f, 60.f)));
+				const float ShiftMag = FMath::Min(FMath::Max(FMath::Abs(Lateral) - KeepOffCenter, 0.f), CameraWallMaxShift);
+				WallShiftTarget = -FMath::Sign(Lateral) * ShiftMag;
+			}
+		}
+	}
+	CameraWallAlpha = FMath::FInterpTo(CameraWallAlpha, bHaveRoadFrame ? 1.f : 0.f, DeltaTime, CameraWallBlendSpeed);
+	CameraWallShift = FMath::FInterpTo(CameraWallShift, WallShiftTarget, DeltaTime, CameraWallBlendSpeed);
+
+	const float CameraYawTarget = HeadingYaw
+		+ FMath::FindDeltaAngleDegrees(HeadingYaw, RoadYaw) * CameraWallAlpha * FMath::Clamp(CameraWallRoadAlign, 0.f, 1.f);
+	CameraYaw = FMath::RInterpTo(FRotator(0.f, CameraYaw, 0.f), FRotator(0.f, CameraYawTarget, 0.f), DeltaTime, CameraYawSpeed).Yaw;
+
 	if (MoveDir.IsNearlyZero())
 	{
 		MoveDir = Forward;
@@ -582,12 +676,23 @@ void AHoverBall::Tick(float DeltaTime)
 	MoveDir.Z = 0.f;
 	MoveDir = MoveDir.GetSafeNormal();
 
-	// Dirección de avance pegada a la superficie (sube y baja con las pendientes; en pared, también)
-	const FVector D = bGrounded
+	FVector D = bGrounded
 		? FVector::VectorPlaneProject(MoveDir, N).GetSafeNormal()
 		: MoveDir;
 
-	// --- Velocidad ---
+	if (bWallDescending)
+	{
+		WallDescentAlpha = FMath::Min(1.f, WallDescentAlpha + DeltaTime / FMath::Max(WallDescentBlendTime, 0.05f));
+		const FVector DownDir = FVector::VectorPlaneProject(FVector(0.f, 0.f, -1.f), N).GetSafeNormal();
+		if (!DownDir.IsNearlyZero() && !D.IsNearlyZero())
+		{
+			const float Blend = FMath::InterpEaseInOut(0.f, 1.f, WallDescentAlpha, 2.f);
+			const float AngleToDown = FMath::Acos(FMath::Clamp(static_cast<float>(FVector::DotProduct(D, DownDir)), -1.f, 1.f));
+			const float Side = FVector::DotProduct(N, FVector::CrossProduct(D, DownDir)) >= 0.f ? 1.f : -1.f;
+			D = D.RotateAngleAxis(FMath::RadiansToDegrees(AngleToDown * Blend * Side), N).GetSafeNormal();
+		}
+	}
+
 	if (bGrounded)
 	{
 		float TargetSpeed = MaxSpeed * (bDrifting ? DriftSpeedFactor : 1.f);
@@ -595,7 +700,7 @@ void AHoverBall::Tick(float DeltaTime)
 		{
 			TargetSpeed = MaxSpeed + BoostSpeedBonus;
 		}
-		// Cuesta arriba (D.Z > 0) baja la velocidad objetivo; cuesta abajo, sube
+
 		const float SlopeScale = bWallRunning ? WallSlopeEffectScale : 1.f;
 		TargetSpeed = FMath::Max(TargetSpeed - D.Z * SlopeSpeedEffect * SlopeScale, 0.f);
 
@@ -613,15 +718,20 @@ void AHoverBall::Tick(float DeltaTime)
 	}
 	else
 	{
-		// En el aire conservamos la velocidad horizontal que llevemos
-		CurrentSpeed = Vel.Size2D();
+		CurrentSpeed = (Vel - DashAppliedVel).Size2D();
 	}
 
-	// --- Aplicar movimiento a la bola ---
 	if (bGrounded && !bJumpedThisFrame)
 	{
-		// Controlamos la velocidad tangente a la superficie; la componente normal la deja la física
-		Sphere->SetPhysicsLinearVelocity(D * CurrentSpeed + VelN + DashVel);
+		FVector NormalVel = VelN;
+		if (bWallRunning)
+		{
+			const float GapError = SurfaceGap - Radius;
+			const float NormalSpeed = FMath::Clamp(-GapError * WallAttachGain, -WallAttachMaxSpeed, WallAttachMaxSpeed);
+			NormalVel = N * NormalSpeed;
+		}
+		Sphere->SetPhysicsLinearVelocity(D * CurrentSpeed + NormalVel + DashVel);
+		DashAppliedVel = DashVel;
 		Sphere->AddForce(-N * (bWallRunning ? WallStickAccel : GroundStickAccel), NAME_None, true);
 	}
 	else if (!bGrounded)
@@ -629,10 +739,15 @@ void AHoverBall::Tick(float DeltaTime)
 		const FVector Right = FRotator(0.f, HeadingYaw + 90.f, 0.f).Vector();
 		Sphere->AddForce(Right * Steer * AirControlAccel, NAME_None, true);
 		Sphere->AddForce(FVector(0.f, 0.f, GetWorld()->GetGravityZ() * ExtraGravityScale), NAME_None, true);
+
+		if (!bJumpedThisFrame && (bRedirectedInAir || !DashVel.IsNearlyZero() || !DashAppliedVel.IsNearlyZero()))
+		{
+			Sphere->SetPhysicsLinearVelocity(Vel + DashVel - DashAppliedVel);
+			DashAppliedVel = DashVel;
+		}
 	}
 	Sphere->SetPhysicsAngularVelocityInDegrees(FVector::ZeroVector);
 
-	// --- Board lean and visual yaw ---
 	const float TurnInput = bDrifting ? DriftBlend : Steer;
 	const float LeanSpeedScale = FMath::Clamp(CurrentSpeed / 800.f, 0.f, 1.f) * (bGrounded ? 1.f : 0.5f);
 	const float TargetBank = TurnInput * (bDrifting ? DriftBankAngle : MaxBankAngle) * LeanSpeedScale;
@@ -640,20 +755,28 @@ void AHoverBall::Tick(float DeltaTime)
 	SmoothedBank = FMath::FInterpTo(SmoothedBank, TargetBank, DeltaTime, LeanSpeed);
 	SmoothedYawOffset = FMath::FInterpTo(SmoothedYawOffset, TargetYawOffset, DeltaTime, LeanSpeed);
 
-	// --- Visual y cámara ---
+	float TargetBoardPitch = 0.f;
+	if (bBoostActive)
+	{
+		TargetBoardPitch = -BoostTiltAngle;
+	}
+	else if (bBrake && bGrounded)
+	{
+		TargetBoardPitch = BrakeTiltAngle * FMath::Clamp(CurrentSpeed / 800.f, 0.f, 1.f);
+	}
+	SmoothedBoardPitch = FMath::FInterpTo(SmoothedBoardPitch, TargetBoardPitch, DeltaTime, BoardPitchSpeed);
+
 	UpdateHover(DeltaTime, bGrounded, N, Vel);
 
 	const float TargetFOV = FMath::Lerp(90.f, 115.f, SpeedAlpha) + (bDrifting ? DriftFOVOffset : 0.f);
 	Camera->SetFieldOfView(FMath::FInterpTo(Camera->FieldOfView, TargetFOV, DeltaTime, CameraZoomSpeed));
 
-	// --- Pivote de la cámara: sigue a la bola en X/Y; la altura se suaviza para no temblar con los baches ---
-	// Nunca baja de PivotMinHeight sobre el centro de la bola, así el pivote no se mete en el terreno.
 	CameraPivotZ = FMath::FInterpTo(CameraPivotZ, Pos.Z + PivotHeight, DeltaTime, PivotZSpeed);
 	CameraPivotZ = FMath::Max(CameraPivotZ, Pos.Z + PivotMinHeight);
-	CameraPivot->SetWorldLocation(FVector(Pos.X, Pos.Y, CameraPivotZ));
 
-	// Cabeceo: la cámara sigue la pendiente del suelo (suavizada). En una bajada el terreno de atrás sube más
-	// rápido que el rayo de la cámara y chocaba con el suelo; así el rayo va paralelo al terreno.
+	const FVector WallCameraOffset = CameraWallRight * CameraWallShift;
+	CameraPivot->SetWorldLocation(FVector(Pos.X + WallCameraOffset.X, Pos.Y + WallCameraOffset.Y, CameraPivotZ));
+
 	const float GroundPitch = bGrounded
 		? FMath::RadiansToDegrees(FMath::Asin(FMath::Clamp(static_cast<float>(D.Z), -1.f, 1.f)))
 		: 0.f;
@@ -661,11 +784,9 @@ void AHoverBall::Tick(float DeltaTime)
 	CameraPitch = FMath::FInterpTo(CameraPitch, TargetCamPitch, DeltaTime, CameraPitchSpeed);
 	CameraPivot->SetWorldRotation(FRotator(CameraPitch, CameraYaw, 0.f));
 
-	// --- Cámara: longitud pedida (zoom del drift), limitada y suavizada por el terreno ---
 	const float WantedArm = bDrifting ? DriftArmLength : BaseArmLength;
 	CameraDesiredLen = FMath::FInterpTo(CameraDesiredLen, WantedArm, DeltaTime, CameraZoomSpeed);
 
-	// Barrido desde el jugador hacia donde quedaría la cámara: ¿hasta dónde se puede alejar sin tocar terreno?
 	float SafeLen = CameraDesiredLen;
 	FString CamBlockedBy = TEXT("-");
 	bool bCamStartPenetrating = false;
@@ -683,8 +804,6 @@ void AHoverBall::Tick(float DeltaTime)
 			CamBlockedBy = FString::Printf(TEXT("%s / %s"), *GetNameSafe(CamHit.GetActor()), *GetNameSafe(CamHit.GetComponent()));
 			if (CamHit.bStartPenetrating)
 			{
-				// El barrido empieza dentro de algo: no hay un punto de choque fiable, así que no tocamos la
-				// longitud (antes esto pegaba la cámara al jugador de golpe)
 				bCamStartPenetrating = true;
 				SafeLen = FMath::Min(CameraAppliedLen, CameraDesiredLen);
 			}
@@ -695,7 +814,6 @@ void AHoverBall::Tick(float DeltaTime)
 		}
 	}
 
-	// Velocidades constantes: se acerca rápido pero sin saltos, y se aleja despacio (evita el vaivén)
 	const bool bCameraBlocked = SafeLen < CameraDesiredLen - 1.f;
 	if (SafeLen > CameraAppliedLen)
 	{
@@ -707,12 +825,10 @@ void AHoverBall::Tick(float DeltaTime)
 	}
 	else
 	{
-		// Zoom del drift hacia dentro, sin terreno de por medio
 		CameraAppliedLen = FMath::FInterpTo(CameraAppliedLen, SafeLen, DeltaTime, CameraZoomSpeed);
 	}
 	SpringArm->TargetArmLength = CameraAppliedLen;
 
-	// Depuración: distancia que debería tener la cámara frente a la que tiene de verdad el brazo de Unreal
 	if (bDebugCamera && GEngine)
 	{
 		const FVector PivotLoc = SpringArm->GetComponentLocation();
@@ -737,14 +853,13 @@ void AHoverBall::Tick(float DeltaTime)
 		GEngine->AddOnScreenDebugMessage(1, 0.f, FColor::Cyan,
 			FString::Printf(TEXT("Vel: %.0f  Vida: %.0f/%.0f  Energia: %.1f/%.1f  %s  Vuelta %d (%.0f%% de %.0f m)  Dist: %.0f m"),
 				CurrentSpeed, Health, MaxHealth, WallEnergy, MaxWallEnergy,
-				bWallRunning ? TEXT("PARED") : (bGrounded ? TEXT("SUELO") : TEXT("AIRE")),
+				bBoostActive ? TEXT("BOOST") : (bWallDescending ? TEXT("BAJADA") : (bWallRunning ? TEXT("PARED") : (bGrounded ? TEXT("SUELO") : TEXT("AIRE")))),
 				GetCurrentLap(), GetLapProgress01() * 100.f, GetCurrentLapLengthMeters(), GetDistanceMeters()));
 	}
 }
 
 void AHoverBall::UpdateHover(float DeltaTime, bool bGrounded, const FVector& GroundNormal, const FVector& Vel)
 {
-	// Muelle vertical: vuelve a su altura normal; en el aire baja un poco si cae rápido
 	const float FallAlpha = bGrounded ? 0.f : FMath::Clamp(-Vel.Z / 2000.f, 0.f, 1.f);
 	const float TargetDeviation = -FallDip * FallAlpha;
 
@@ -765,7 +880,6 @@ void AHoverBall::UpdateHover(float DeltaTime, bool bGrounded, const FVector& Gro
 
 	BoardMesh->SetRelativeLocation(BoardBaseLocation + FVector(0.f, 0.f, HoverDeviation));
 
-	// Inclinación: en tierra sigue al suelo; en el aire, la trayectoria (morro arriba/abajo)
 	FQuat TargetQuat;
 	if (bGrounded)
 	{
@@ -778,7 +892,133 @@ void AHoverBall::UpdateHover(float DeltaTime, bool bGrounded, const FVector& Gro
 	}
 	BoardTilt = FQuat::Slerp(BoardTilt, TargetQuat, FMath::Clamp(DeltaTime * TiltSpeed, 0.f, 1.f));
 	const FQuat Lean = FRotator(0.f, SmoothedYawOffset + DashSpinAngle, SmoothedBank).Quaternion();
-	BoardMesh->SetWorldRotation(BoardTilt * Lean * BoardBaseRotation);
+
+	const FQuat PitchLean = FRotator(SmoothedBoardPitch, 0.f, 0.f).Quaternion();
+	BoardMesh->SetWorldRotation(BoardTilt * PitchLean * Lean * BoardBaseRotation);
 
 	LastVelocityZ = Vel.Z;
+}
+
+void AHoverBall::ApplyDashHits()
+{
+	if (DashDamage <= 0.f)
+	{
+		return;
+	}
+
+	if (!GameManager.IsValid())
+	{
+		GameManager = AHoverBashGameManager::Get(this);
+	}
+	if (!GameManager.IsValid())
+	{
+		return;
+	}
+
+	const FVector Pos = GetActorLocation();
+	const float RadiusSq = DashHitRadius * DashHitRadius;
+
+	for (const TWeakObjectPtr<AEnemyBase>& WeakEnemy : GameManager->GetEnemies())
+	{
+		AEnemyBase* Enemy = WeakEnemy.Get();
+		if (!Enemy || Enemy->IsDead() || DashHitEnemies.Contains(WeakEnemy))
+		{
+			continue;
+		}
+
+		if (FVector::DistSquared(Pos, Enemy->GetActorLocation()) <= RadiusSq)
+		{
+			DashHitEnemies.Add(WeakEnemy);
+			UGameplayStatics::ApplyDamage(Enemy, DashDamage, GetController(), this, UDamageType::StaticClass());
+		}
+	}
+}
+
+int32 AHoverBall::GetExperienceToNextLevel() const
+{
+	const float Needed = static_cast<float>(ExperienceFirstLevel) * FMath::Pow(ExperienceGrowth, static_cast<float>(Level - 1));
+	return FMath::Max(1, FMath::RoundToInt(Needed));
+}
+
+float AHoverBall::GetExperiencePercent() const
+{
+	return FMath::Clamp(static_cast<float>(Experience) / static_cast<float>(GetExperienceToNextLevel()), 0.f, 1.f);
+}
+
+void AHoverBall::AddExperience(int32 Amount)
+{
+	if (bDead || Amount <= 0)
+	{
+		return;
+	}
+
+	Experience += Amount;
+	while (Experience >= GetExperienceToNextLevel())
+	{
+		Experience -= GetExperienceToNextLevel();
+		++Level;
+		OnLevelUp(Level);
+	}
+}
+
+void AHoverBall::HandleDeath()
+{
+	const FVector DeathVelocity = Sphere->GetPhysicsLinearVelocity();
+
+	SteerInput = 0.f;
+	bDriftHeld = false;
+	bBoostHeld = false;
+	bBoostActive = false;
+	bJumpQueued = false;
+	bWallRunning = false;
+	bWallDescending = false;
+	DashQueued = 0;
+
+	Sphere->SetPhysicsLinearVelocity(FVector::ZeroVector);
+	Sphere->SetPhysicsAngularVelocityInDegrees(FVector::ZeroVector);
+	Sphere->SetSimulatePhysics(false);
+	Sphere->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+
+	BoardMesh->DetachFromComponent(FDetachmentTransformRules::KeepWorldTransform);
+	BoardMesh->SetCollisionProfileName(TEXT("PhysicsActor"));
+	BoardMesh->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+	BoardMesh->SetUseCCD(true);
+	BoardMesh->SetEnableGravity(true);
+	BoardMesh->SetSimulatePhysics(true);
+	BoardMesh->SetPhysicsLinearVelocity(DeathVelocity * DeathBoardSpeedScale + FVector(0.f, 0.f, DeathBoardKick));
+	BoardMesh->SetPhysicsAngularVelocityInDegrees(
+		FVector(FMath::FRandRange(-1.f, 1.f), FMath::FRandRange(-1.f, 1.f), FMath::FRandRange(-1.f, 1.f)) * DeathBoardSpin);
+
+	HideWorldForDeath();
+}
+
+void AHoverBall::HideWorldForDeath()
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	for (TActorIterator<AActor> It(World); It; ++It)
+	{
+		AActor* Other = *It;
+		if (Other == this || Other->IsA<ALight>() || Other->IsA<ASkyLight>() || Other->IsA<AController>()
+			|| Other->IsA<APlayerCameraManager>() || Other->IsA<AHoverBashGameManager>())
+		{
+			continue;
+		}
+
+		Other->SetActorHiddenInGame(true);
+		Other->ForEachComponent<USceneComponent>(false, [](USceneComponent* Component)
+			{
+				Component->SetVisibility(false, false);
+			});
+	}
+}
+
+void AHoverBall::TickDead(float DeltaTime)
+{
+	const FVector Target = BoardMesh->GetComponentLocation() + FVector(0.f, 0.f, PivotHeight);
+	CameraPivot->SetWorldLocation(FMath::VInterpTo(CameraPivot->GetComponentLocation(), Target, DeltaTime, DeathCameraFollowSpeed));
 }
